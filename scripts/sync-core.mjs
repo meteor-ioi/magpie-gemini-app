@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
-const sourceRoot = path.resolve(pkgRoot, '..', 'gemini-app2api');
+const sourceRoot = path.resolve(
+  process.env.UPSTREAM_DIR || process.argv[2] || path.resolve(pkgRoot, '..', 'gemini-app2api'),
+);
 const coreRoot = path.join(pkgRoot, 'core');
 
 export const CORE_FILES = [
@@ -27,6 +29,7 @@ export const CORE_FILES = [
   'src/gateway/automatic-recovery.mjs',
   'src/gateway/image-download.mjs',
   'src/gateway/image-upload.mjs',
+  'src/gateway/native-conversation-cleanup.mjs',
   'src/gateway/native-diagnostic.mjs',
   'src/gateway/native-evidence.mjs',
   'src/gateway/native-response-limits.mjs',
@@ -34,6 +37,7 @@ export const CORE_FILES = [
   'src/gateway/native-search-diagnostic.mjs',
   'src/gateway/native-search-metadata.mjs',
   'src/gateway/native-transport.mjs',
+  'src/gateway/outbound-proxy.mjs',
   'src/gateway/output-recovery.mjs',
   'src/gateway/quota-failover.mjs',
   'src/gateway/quota-transport.mjs',

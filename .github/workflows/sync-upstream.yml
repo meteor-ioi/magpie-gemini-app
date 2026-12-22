@@ -1,0 +1,138 @@
+name: Sync upstream core
+
+on:
+  schedule:
+    # Runs daily at 02:17 UTC (10:17 Asia/Shanghai)
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream-core
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout plugin fork
+        uses: actions/checkout@v4
+        with:
+          path: plugin
+          fetch-depth: 0
+
+      - name: Checkout upstream (ShawTim/gemini-app2api)
+        uses: actions/checkout@v4
+        with:
+          repository: ShawTim/gemini-app2api
+          path: upstream
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Read upstream version info
+        id: upstream
+        working-directory: upstream
+        run: |
+          SHA_FULL="$(git rev-parse HEAD)"
+          SHA_SHORT="$(git rev-parse --short HEAD)"
+          TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo 'no-tag')"
+          SUBJECT="$(git log -1 --pretty=%s)"
+          echo "sha_full=$SHA_FULL" >> "$GITHUB_OUTPUT"
+          echo "sha_short=$SHA_SHORT" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "subject=$SUBJECT" >> "$GITHUB_OUTPUT"
+
+      - name: Sync core modules
+        working-directory: plugin
+        env:
+          UPSTREAM_DIR: ${{ github.workspace }}/upstream
+        run: node scripts/sync-core.mjs
+
+      - name: Check for changes
+        id: changes
+        working-directory: plugin
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "Core is already up to date with upstream."
+          else
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            git status -s
+          fi
+
+      - name: Run unit tests
+        id: tests
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: plugin
+        continue-on-error: true
+        run: |
+          set +e
+          bun test test/ > /tmp/bun-test.log 2>&1
+          CODE=$?
+          cat /tmp/bun-test.log
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+          exit "$CODE"
+
+      - name: Push branch and create/update PR
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: plugin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: sync/upstream-core
+          SHA_FULL: ${{ steps.upstream.outputs.sha_full }}
+          SHA_SHORT: ${{ steps.upstream.outputs.sha_short }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+          SUBJECT: ${{ steps.upstream.outputs.subject }}
+          TEST_EXIT: ${{ steps.tests.outputs.exit_code }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add -A
+          git commit -m "chore(core): sync upstream ShawTim/gemini-app2api to ${TAG} (${SHA_SHORT})"
+          git push --force origin "$BRANCH"
+
+          if [ "$TEST_EXIT" = "0" ]; then
+            TEST_STATUS="Passed (\`bun test test/\` exited 0)"
+            DRAFT_FLAG=""
+          else
+            TEST_STATUS="Failed (\`bun test test/\` exited ${TEST_EXIT}) — manual adaptation required before merging"
+            DRAFT_FLAG="--draft"
+          fi
+
+          {
+            echo "## Upstream Core Sync"
+            echo ""
+            echo "- Upstream: \`ShawTim/gemini-app2api\`"
+            echo "- Commit: [\`${SHA_SHORT}\`](https://github.com/ShawTim/gemini-app2api/commit/${SHA_FULL}) (\`${TAG}\`)"
+            echo "- Subject: ${SUBJECT}"
+            echo "- Tests: ${TEST_STATUS}"
+            echo ""
+            echo "<details><summary>bun test output</summary>"
+            echo ""
+            echo '```'
+            tail -n 120 /tmp/bun-test.log
+            echo '```'
+            echo "</details>"
+          } > /tmp/pr-body.md
+
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')"
+          TITLE="chore(core): sync upstream to ${TAG} (${SHA_SHORT})"
+
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file /tmp/pr-body.md
+            echo "Updated PR #$EXISTING_PR"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file /tmp/pr-body.md $DRAFT_FLAG
+          fi
