@@ -1,15 +1,98 @@
-const LIMITS = { bytes: 256 * 1024, depth: 16, nodes: 4096, tools: 64, work: 65536 };
+export const DEFAULT_MAX_PROMPT_TOOLS = 256;
+export const MIN_PROMPT_TOOLS = 1;
+export const MAX_PROMPT_TOOLS = 512;
+export const DEFAULT_MAX_TOOL_DECLARATION_BYTES = 512 * 1024;
+export const MIN_TOOL_DECLARATION_BYTES = 16 * 1024;
+export const MAX_TOOL_DECLARATION_BYTES = 1024 * 1024;
+export const MAX_TOOL_DECLARATION_NODES = 32768;
+export const GATEWAY_MAX_TOOLS_ENV = 'GATEWAY_MAX_TOOLS';
+export const GATEWAY_MAX_TOOL_DECLARATION_BYTES_ENV = 'GATEWAY_MAX_TOOL_DECLARATION_BYTES';
 
-function error(code, message = code, status = 400) {
-  const e = new Error(message); e.code = code; e.status = status; return e;
+export const PROMPT_TOOL_LIMITS = Object.freeze({
+  bytes: 256 * 1024,
+  declarationBytes: DEFAULT_MAX_TOOL_DECLARATION_BYTES,
+  depth: 16,
+  nodes: 4096,
+  declarationNodes: Math.floor(DEFAULT_MAX_TOOL_DECLARATION_BYTES / 32),
+  tools: DEFAULT_MAX_PROMPT_TOOLS,
+  work: 65536,
+});
+const LIMITS = PROMPT_TOOL_LIMITS;
+
+function error(code, message = code, status = 400, param = null) {
+  const e = new Error(message); e.code = code; e.status = status;
+  if (param !== null) e.param = param;
+  return e;
+}
+
+function parseBoundedIntEnv(raw, min, max, errorCode) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') throw error(errorCode);
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) throw error(errorCode);
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw error(errorCode);
+  return parsed;
+}
+
+export function parseMaxToolsEnv(raw) {
+  return parseBoundedIntEnv(raw, MIN_PROMPT_TOOLS, MAX_PROMPT_TOOLS, 'INVALID_MAX_TOOLS');
+}
+
+export function parseMaxToolDeclarationBytesEnv(raw) {
+  return parseBoundedIntEnv(raw, MIN_TOOL_DECLARATION_BYTES, MAX_TOOL_DECLARATION_BYTES, 'INVALID_MAX_TOOL_DECLARATION_BYTES');
+}
+
+export function resolvePromptToolLimits(options = undefined) {
+  if (options === undefined || options === null) return LIMITS;
+  if (options === LIMITS) return LIMITS;
+  if (typeof options !== 'object' || Array.isArray(options)) throw error('INVALID_TOOL_LIMITS');
+  const rawTools = options.maxTools !== undefined ? options.maxTools : options.tools;
+  const rawBytes = options.maxDeclarationBytes !== undefined ? options.maxDeclarationBytes : options.declarationBytes;
+  const tools = rawTools === undefined ? DEFAULT_MAX_PROMPT_TOOLS : rawTools;
+  const declarationBytes = rawBytes === undefined ? DEFAULT_MAX_TOOL_DECLARATION_BYTES : rawBytes;
+  if (!Number.isSafeInteger(tools) || tools < MIN_PROMPT_TOOLS || tools > MAX_PROMPT_TOOLS) {
+    throw error('INVALID_MAX_TOOLS');
+  }
+  if (!Number.isSafeInteger(declarationBytes) || declarationBytes < MIN_TOOL_DECLARATION_BYTES || declarationBytes > MAX_TOOL_DECLARATION_BYTES) {
+    throw error('INVALID_MAX_TOOL_DECLARATION_BYTES');
+  }
+  if (tools === LIMITS.tools && declarationBytes === LIMITS.declarationBytes) return LIMITS;
+  const declarationNodes = Math.min(MAX_TOOL_DECLARATION_NODES, Math.floor(declarationBytes / 32));
+  return Object.freeze({
+    ...LIMITS,
+    tools,
+    declarationBytes,
+    declarationNodes,
+  });
+}
+
+export function resolvePromptToolLimitsEnv(env = {}) {
+  const src = env && typeof env === 'object' ? env : {};
+  const maxTools = parseMaxToolsEnv(src[GATEWAY_MAX_TOOLS_ENV]);
+  const maxDeclarationBytes = parseMaxToolDeclarationBytesEnv(src[GATEWAY_MAX_TOOL_DECLARATION_BYTES_ENV]);
+  return resolvePromptToolLimits({ maxTools, maxDeclarationBytes });
 }
 const declaration = (message) => error('INVALID_TOOL_DECLARATION', message);
 const badSchema = (message) => error('UNSUPPORTED_TOOL_SCHEMA', message);
 
-function jsonTree(value, state, depth = 0, seen = new Set(), maxDepth = LIMITS.depth) {
-  if (++state.nodes > LIMITS.nodes || depth > maxDepth) throw error('TOOL_SIZE_LIMIT');
-  const add = n => { state.bytes = (state.bytes || 0) + n; if (state.bytes > LIMITS.bytes) throw error('TOOL_SIZE_LIMIT'); };
-  if (typeof value === 'string') { if (Buffer.from(value).toString('utf8') !== value) throw error('INVALID_TOOL_STRING'); add(Buffer.byteLength(value)); return; }
+function jsonTree(
+  value,
+  state,
+  depth = 0,
+  seen = new Set(),
+  maxDepth = LIMITS.depth,
+  limits = { maxNodes: LIMITS.nodes, maxBytes: LIMITS.bytes, paramPrefix: 'tools' },
+) {
+  const { maxNodes = LIMITS.nodes, maxBytes = LIMITS.bytes, paramPrefix = 'tools' } = limits;
+  if (++state.nodes > maxNodes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.nodes` : null);
+  if (depth > maxDepth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.depth` : null);
+  const add = n => {
+    state.bytes = (state.bytes || 0) + n;
+    if (state.bytes > maxBytes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.bytes` : null);
+  };
+  if (typeof value === 'string') { if (!value.isWellFormed()) throw error('INVALID_TOOL_STRING'); add(Buffer.byteLength(value)); return; }
   if (value === null || typeof value === 'boolean') { add(4); return; }
   if (typeof value === 'number') { if (!Number.isFinite(value)) throw declaration('Non-finite JSON number'); add(8); return; }
   if (typeof value !== 'object') throw declaration('Value is not plain JSON');
@@ -17,8 +100,8 @@ function jsonTree(value, state, depth = 0, seen = new Set(), maxDepth = LIMITS.d
   if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) throw declaration('Non-plain JSON object');
   seen.add(value);
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) { if (!Object.hasOwn(value, i)) throw declaration('Sparse array'); jsonTree(value[i], state, depth + 1, seen, maxDepth); }
-  } else for (const key of Object.keys(value)) { add(Buffer.byteLength(key)); jsonTree(value[key], state, depth + 1, seen, maxDepth); }
+    for (let i = 0; i < value.length; i++) { if (!Object.hasOwn(value, i)) throw declaration('Sparse array'); jsonTree(value[i], state, depth + 1, seen, maxDepth, limits); }
+  } else for (const key of Object.keys(value)) { add(Buffer.byteLength(key)); jsonTree(value[key], state, depth + 1, seen, maxDepth, limits); }
   seen.delete(value);
 }
 function clone(v) { return Array.isArray(v) ? v.map(clone) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, clone(x)])) : v; }
@@ -144,7 +227,7 @@ function checkSchema(root, { rejectUnsupportedKeywords = false } = {}) {
   const defs = new Map();
   const walked = new WeakSet();
   function walk(s, depth=0, visited=new Set()) {
-    if (depth > LIMITS.depth) throw error('TOOL_SIZE_LIMIT');
+    if (depth > LIMITS.depth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
     if (typeof s === 'boolean') return;
     if (!s || typeof s !== 'object' || Array.isArray(s)) throw badSchema('Schema must be an object');
     if (visited.has(s)) throw badSchema('Cyclic schema'); visited.add(s); walked.add(s);
@@ -204,12 +287,33 @@ function checkSchema(root, { rejectUnsupportedKeywords = false } = {}) {
 
 // Unknown optional metadata/validation keywords are ignored deliberately; known
 // constraints above are checked strictly. Arbitrary regex/pattern hints are never executed.
-export function compilePromptTools(tools = []) {
+const compiledToolSchemas = new WeakSet();
+const compiledOutputSchemas = new WeakSet();
+
+function deepFreeze(value) {
+  if (!value || typeof value !== 'object') return value;
+  if (Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Array.isArray(value) ? value : Object.values(value)) {
+    deepFreeze(child);
+  }
+  return value;
+}
+
+export function compilePromptTools(tools = [], toolLimits = undefined) {
   if (!Array.isArray(tools)) throw declaration('Tools must be an array');
-  if (tools.length > LIMITS.tools) throw error('TOOL_SIZE_LIMIT');
-  const state={nodes:0}; jsonTree(tools,state,0,new Set(),LIMITS.depth * 3 + 4);
+  const limits = toolLimits === undefined ? LIMITS : resolvePromptToolLimits(toolLimits);
+  if (tools.length > limits.tools) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.count');
+  const state = { nodes: 0 };
+  jsonTree(tools, state, 0, new Set(), LIMITS.depth * 3 + 4, {
+    maxNodes: limits.declarationNodes,
+    maxBytes: limits.declarationBytes,
+    paramPrefix: 'tools',
+  });
   let text; try { text = JSON.stringify(tools); } catch { throw declaration('Tools are not JSON serializable'); }
-  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > LIMITS.bytes) throw error('TOOL_SIZE_LIMIT');
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > limits.declarationBytes) {
+    throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.bytes');
+  }
   const out = new Map();
   for (const tool of tools) {
     if (!tool || typeof tool !== 'object' || Array.isArray(tool) || tool.type !== 'function') throw error('UNSUPPORTED_TOOL_TYPE');
@@ -222,8 +326,17 @@ export function compilePromptTools(tools = []) {
     if(own(fn,'description')&&typeof fn.description!=='string') throw declaration('Invalid description');
     if(own(fn,'strict')&&typeof fn.strict!=='boolean') throw declaration('Invalid strict hint');
     const parameters=own(fn,'parameters')?fn.parameters:{type:'object'};
+    jsonTree(parameters, { nodes: 0 }, 0, new Set(), LIMITS.depth * 3 + 4, {
+      maxNodes: LIMITS.nodes,
+      maxBytes: LIMITS.bytes,
+      paramPrefix: 'tools',
+    });
     checkSchema(parameters);
-    out.set(fn.name,{name:fn.name,parameters:clone(parameters)});
+    const compiledParameters = deepFreeze(clone(parameters));
+    if (compiledParameters && typeof compiledParameters === 'object') {
+      compiledToolSchemas.add(compiledParameters);
+    }
+    out.set(fn.name, Object.freeze({ name: fn.name, parameters: compiledParameters }));
   }
   return out;
 }
@@ -252,7 +365,11 @@ export function compileOutputSchema(schema) {
   } catch (e) {
     throw error(e?.code === 'TOOL_SIZE_LIMIT' ? 'OUTPUT_SCHEMA_SIZE_LIMIT' : 'UNSUPPORTED_OUTPUT_SCHEMA', e?.message || 'Unsupported output schema', 400);
   }
-  return clone(schema);
+  const compiled = deepFreeze(clone(schema));
+  if (compiled && typeof compiled === 'object') {
+    compiledOutputSchemas.add(compiled);
+  }
+  return compiled;
 }
 
 function parseFiniteDecimal(num) {
@@ -339,18 +456,22 @@ function validateValueAgainstSchema(value, schema, mismatchCode, mismatchMessage
 }
 
 export function validatePromptToolArguments(value, schema) {
-  jsonTree(schema,{nodes:0},0,new Set(),LIMITS.depth * 3 + 4);
-  checkSchema(schema);
+  if (!schema || typeof schema !== 'object' || !compiledToolSchemas.has(schema)) {
+    jsonTree(schema, { nodes: 0 }, 0, new Set(), LIMITS.depth * 3 + 4);
+    checkSchema(schema);
+  }
   return validateValueAgainstSchema(value, schema, 'TOOL_ARGUMENT_SCHEMA_MISMATCH', 'Tool arguments do not match schema');
 }
 
 /** Validate parsed structured output JSON against a bounded JSON Schema. */
 export function validateOutputValue(value, schema) {
-  try {
-    jsonTree(schema, { nodes: 0 }, 0, new Set(), LIMITS.depth * 3 + 4);
-    checkSchema(schema, { rejectUnsupportedKeywords: true });
-  } catch (e) {
-    throw mapOutputSchemaError(e);
+  if (!schema || typeof schema !== 'object' || !compiledOutputSchemas.has(schema)) {
+    try {
+      jsonTree(schema, { nodes: 0 }, 0, new Set(), LIMITS.depth * 3 + 4);
+      checkSchema(schema, { rejectUnsupportedKeywords: true });
+    } catch (e) {
+      throw mapOutputSchemaError(e);
+    }
   }
   return validateValueAgainstSchema(value, schema, 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH', 'Structured output does not match schema', { strictApplicability: true });
 }
